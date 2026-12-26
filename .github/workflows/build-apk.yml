@@ -1,97 +1,31 @@
-name: Build APK
-
-on:
-  push:
-    branches: [ main ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: '17'
-
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.27.4'
-          channel: 'stable'
-
-      - name: Generate Android project files
-        run: |
-          mkdir -p lib
-          if [ ! -f lib/main.dart ] && [ -f main.dart ]; then
-            cp main.dart lib/main.dart
-          fi
-          cp lib/main.dart /tmp/main.dart.backup
-          cp pubspec.yaml /tmp/pubspec.yaml.backup
-          rm -rf android
-          flutter create --platforms=android --org ru.chevau --project-name chevau .
-          cp /tmp/main.dart.backup lib/main.dart
-          cp /tmp/pubspec.yaml.backup pubspec.yaml
-          sed -i 's/android:label="chevau"/android:label="ЧеВау"/' android/app/src/main/AndroidManifest.xml
-          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
-
-      - name: Setup signing key
-        run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/upload-keystore.jks
-          cat > android/key.properties <<EOF
-          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
-          keyPassword=${{ secrets.KEY_PASSWORD }}
-          keyAlias=${{ secrets.KEY_ALIAS }}
-          storeFile=upload-keystore.jks
-          EOF
-
-      - name: Patch build.gradle for signing
+- name: Patch build.gradle for signing
         run: |
           python3 - <<'PY'
-          import pathlib
+          import pathlib, re
           p = pathlib.Path("android/app/build.gradle")
           s = p.read_text()
 
-          header = """
-          def keystoreProperties = new Properties()
-          def keystorePropertiesFile = rootProject.file('key.properties')
-          if (keystorePropertiesFile.exists()) {
-              keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
-          }
-          """
+          # 1. Добавляем загрузку key.properties после plugins
+          if "keystoreProperties" not in s:
+              s = s.replace("plugins {", "plugins {\n}\n\ndef keystoreProperties = new Properties()\ndef keystorePropertiesFile = rootProject.file('key.properties')\nif (keystorePropertiesFile.exists()) {\n    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))\n}\n", 1)
 
-          if "keystorePropertiesFile" not in s:
-              idx = s.find("android {")
-              s = s[:idx] + header + "\n" + s[idx:]
-
-          signing_block = """    signingConfigs {
-                  release {
-                      keyAlias keystoreProperties['keyAlias']
-                      keyPassword keystoreProperties['keyPassword']
-                      storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null
-                      storePassword keystoreProperties['storePassword']
-                  }
-              }
-          """
-
+          # 2. Вставляем signingConfigs ПЕРЕД buildTypes
+          signing_block = """
+    signingConfigs {
+        release {
+            keyAlias keystoreProperties['keyAlias']
+            keyPassword keystoreProperties['keyPassword']
+            storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null
+            storePassword keystoreProperties['storePassword']
+        }
+    }
+"""
           if "signingConfigs" not in s:
-              s = s.replace("android {", "android {\n" + signing_block, 1)
+              s = re.sub(r'(buildTypes\s*\{)', signing_block + r'\n\1', s, count=1)
 
-          s = s.replace("signingConfig = signingConfigs.debug", "signingConfig = signingConfigs.release")
-          s = s.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
+          # 3. В buildTypes.release меняем debug-подпись на нашу release
+          s = s.replace("signingConfigs.debug", "signingConfigs.release")
+
           p.write_text(s)
           print("Gradle patched successfully")
           PY
-
-      - name: Get dependencies
-        run: flutter pub get
-
-      - name: Build APK
-        run: flutter build apk --release
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-release
-          path: build/app/outputs/flutter-apk/app-release.apk
