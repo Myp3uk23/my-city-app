@@ -34,6 +34,7 @@ jobs:
           cp /tmp/main.dart.backup lib/main.dart
           cp /tmp/pubspec.yaml.backup pubspec.yaml
           sed -i 's/android:label="chevau"/android:label="ЧеВау"/' android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application| <uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
 
       - name: Get dependencies
         run: flutter pub get
