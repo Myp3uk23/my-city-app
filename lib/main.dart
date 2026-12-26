@@ -8,7 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const dataUrl =
-    'https://raw.githubusercontent.com/Myp3uk23/-/e2bdff46307bb8d0e6ad19fe891cfbc6ab18e11e/%D0%A7%D0%B5%D0%92%D0%B0%D1%83';
+    'https://raw.githubusercontent.com/Myp3uk23/city-data/refs/heads/main/places.json';
 
 /// Как часто ходить за новыми данными: 12 часов = два раза в день.
 const refreshInterval = Duration(hours: 12);
