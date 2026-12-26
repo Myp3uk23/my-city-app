@@ -34,7 +34,55 @@ jobs:
           cp /tmp/main.dart.backup lib/main.dart
           cp /tmp/pubspec.yaml.backup pubspec.yaml
           sed -i 's/android:label="chevau"/android:label="ЧеВау"/' android/app/src/main/AndroidManifest.xml
-          sed -i 's|<application| <uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+
+      - name: Setup signing key
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/upload-keystore.jks
+          cat > android/key.properties <<EOF
+          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
+          keyPassword=${{ secrets.KEY_PASSWORD }}
+          keyAlias=${{ secrets.KEY_ALIAS }}
+          storeFile=upload-keystore.jks
+          EOF
+
+      - name: Patch build.gradle for signing
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("android/app/build.gradle")
+          s = p.read_text()
+
+          header = """
+          def keystoreProperties = new Properties()
+          def keystorePropertiesFile = rootProject.file('key.properties')
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+          }
+          """
+
+          if "keystorePropertiesFile" not in s:
+              idx = s.find("android {")
+              s = s[:idx] + header + "\n" + s[idx:]
+
+          signing_block = """    signingConfigs {
+                  release {
+                      keyAlias keystoreProperties['keyAlias']
+                      keyPassword keystoreProperties['keyPassword']
+                      storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null
+                      storePassword keystoreProperties['storePassword']
+                  }
+              }
+          """
+
+          if "signingConfigs" not in s:
+              s = s.replace("android {", "android {\n" + signing_block, 1)
+
+          s = s.replace("signingConfig = signingConfigs.debug", "signingConfig = signingConfigs.release")
+          s = s.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
+          p.write_text(s)
+          print("Gradle patched successfully")
+          PY
 
       - name: Get dependencies
         run: flutter pub get
