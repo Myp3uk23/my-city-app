@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
@@ -323,6 +324,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return Scaffold(
       drawer: Drawer(
+        width: 235,
         child: Builder(
           builder: (drawerContext) => ListView(
             padding: EdgeInsets.zero,
@@ -337,6 +339,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   Navigator.pop(drawerContext);
                   _updateApp();
                 },
+              ),
+              const ListTile(
+                leading: Icon(Icons.favorite),
+                title: Text('Любимые места'),
+                subtitle: Text('В разработке'),
+                enabled: false,
               ),
               ListTile(
                 leading: const Icon(Icons.settings),
@@ -435,6 +443,7 @@ class NewsVideo extends StatefulWidget {
 class _NewsVideoState extends State<NewsVideo> {
   VideoPlayerController? _controller;
   bool _failed = false;
+  double _placeholderHeight = 180;
 
   @override
   void initState() {
@@ -442,12 +451,15 @@ class _NewsVideoState extends State<NewsVideo> {
     _init();
   }
 
-  Future<void> _init() async {
+  Future<void> _init({Duration start = Duration.zero}) async {
     VideoPlayerController? controller;
     try {
       controller = VideoPlayerController.networkUrl(Uri.parse(widget.url));
       _controller = controller;
       await controller.initialize();
+      if (start > Duration.zero && mounted && _controller == controller) {
+        await controller.seekTo(start);
+      }
     } catch (e) {
       debugPrint('Ошибка видео: $e');
       _failed = true;
@@ -486,6 +498,23 @@ class _NewsVideoState extends State<NewsVideo> {
     }
   }
 
+  Future<void> _openFullscreen(VideoPlayerController c) async {
+    final position = c.value.position;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    // Освобождаем плеер ленты; место под ним сохраняем той же высоты.
+    _placeholderHeight = context.size?.height ?? 180;
+    setState(() => _controller = null);
+    await c.pause();
+    await c.dispose();
+
+    final end = await navigator.push<Duration>(
+      MaterialPageRoute(
+        builder: (_) => FullscreenVideo(widget.url, start: position),
+      ),
+    );
+    if (mounted) await _init(start: end ?? position);
+  }
+
   Widget _error() => TextButton.icon(
         onPressed: _retry,
         icon: const Icon(Icons.refresh),
@@ -496,7 +525,7 @@ class _NewsVideoState extends State<NewsVideo> {
   Widget build(BuildContext context) {
     final c = _controller;
     if (_failed) return _error();
-    if (c == null) return const SizedBox(height: 180);
+    if (c == null) return SizedBox(height: _placeholderHeight);
     return ValueListenableBuilder<VideoPlayerValue>(
       valueListenable: c,
       builder: (context, value, _) {
@@ -517,14 +546,149 @@ class _NewsVideoState extends State<NewsVideo> {
               ),
             ),
             VideoProgressIndicator(c, allowScrubbing: true),
-            IconButton(
-              tooltip: value.isPlaying ? 'Пауза' : 'Воспроизвести',
-              icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
-              onPressed: () => _toggle(c),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                IconButton(
+                  tooltip: value.isPlaying ? 'Пауза' : 'Воспроизвести',
+                  icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
+                  onPressed: () => _toggle(c),
+                ),
+                IconButton(
+                  tooltip: 'На весь экран',
+                  icon: const Icon(Icons.fullscreen),
+                  onPressed: () => _openFullscreen(c),
+                ),
+              ],
             ),
           ],
         );
       },
+    );
+  }
+}
+
+class FullscreenVideo extends StatefulWidget {
+  const FullscreenVideo(this.url, {required this.start, super.key});
+  final String url;
+  final Duration start;
+
+  @override
+  State<FullscreenVideo> createState() => _FullscreenVideoState();
+}
+
+class _FullscreenVideoState extends State<FullscreenVideo> {
+  late final VideoPlayerController _controller;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    SystemChrome.setPreferredOrientations([
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+    _controller = VideoPlayerController.networkUrl(Uri.parse(widget.url));
+    _init();
+  }
+
+  Future<void> _init() async {
+    try {
+      await _controller.initialize();
+      if (!mounted) return;
+      await _controller.seekTo(widget.start);
+      if (!mounted) return;
+      await _controller.play();
+    } catch (e) {
+      debugPrint('Ошибка видео: $e');
+      _failed = true;
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    super.dispose();
+  }
+
+  // Возвращаем в ленту позицию, на которой остановились.
+  void _close() => Navigator.of(context).pop(
+        _controller.value.isInitialized
+            ? _controller.value.position
+            : widget.start,
+      );
+
+  Future<void> _toggle() async {
+    final value = _controller.value;
+    if (value.isPlaying) {
+      await _controller.pause();
+    } else {
+      if (value.position >= value.duration) {
+        await _controller.seekTo(Duration.zero);
+      }
+      if (mounted) await _controller.play();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope<Duration>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _close();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: ValueListenableBuilder<VideoPlayerValue>(
+          valueListenable: _controller,
+          builder: (context, value, _) => Stack(
+            fit: StackFit.expand,
+            children: [
+              Center(
+                child: _failed || value.hasError
+                    ? const Text('Не удалось загрузить видео',
+                        style: TextStyle(color: Colors.white))
+                    : value.isInitialized
+                        ? AspectRatio(
+                            aspectRatio: value.aspectRatio,
+                            child: VideoPlayer(_controller),
+                          )
+                        : const CircularProgressIndicator(),
+              ),
+              SafeArea(
+                child: Column(
+                  children: [
+                    Align(
+                      alignment: Alignment.topRight,
+                      child: IconButton(
+                        tooltip: 'Выйти из полноэкранного режима',
+                        color: Colors.white,
+                        icon: const Icon(Icons.fullscreen_exit),
+                        onPressed: _close,
+                      ),
+                    ),
+                    const Spacer(),
+                    if (value.isInitialized) ...[
+                      VideoProgressIndicator(_controller, allowScrubbing: true),
+                      IconButton(
+                        tooltip: value.isPlaying ? 'Пауза' : 'Воспроизвести',
+                        color: Colors.white,
+                        icon: Icon(
+                            value.isPlaying ? Icons.pause : Icons.play_arrow),
+                        onPressed: _toggle,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
