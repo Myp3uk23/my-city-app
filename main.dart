@@ -1,9 +1,15 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
@@ -14,6 +20,9 @@ const dataUrl =
 /// Как часто ходить за новыми данными.
 /// 5 минут для тестов; перед релизом вернуть Duration(hours: 12).
 const refreshInterval = Duration(minutes: 5);
+
+const releaseUrl =
+    'https://github.com/Myp3uk23/my-city-app/releases/latest/download';
 
 void main() => runApp(const ChevauApp());
 
@@ -188,9 +197,157 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (mounted) setState(() => _loading = false);
   }
 
+  bool _updating = false;
+
+  void _message(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Future<void> _updateApp() async {
+    if (_updating) return;
+    _updating = true;
+    try {
+      _message('Проверяем обновления…');
+      final info = await PackageInfo.fromPlatform();
+      final response = await http
+          .get(Uri.parse('$releaseUrl/version.txt'))
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) {
+        throw HttpException('HTTP ${response.statusCode}');
+      }
+      final latest = int.parse(response.body.trim());
+      if (latest <= int.parse(info.buildNumber)) {
+        _message('У вас последняя версия');
+        return;
+      }
+
+      // Разрешение спрашиваем до скачивания, чтобы не тратить трафик зря.
+      if (!await Permission.requestInstallPackages.request().isGranted) {
+        _message('Разрешите установку из этого источника и нажмите ещё раз');
+        return;
+      }
+
+      final apk = await _downloadApk(latest);
+      final result = await OpenFilex.open(
+        apk.path,
+        type: 'application/vnd.android.package-archive',
+      );
+      if (result.type != ResultType.done) {
+        debugPrint('Установка: ${result.message}');
+        _message('Не удалось запустить установку');
+      }
+    } on SocketException {
+      _message('Нет связи с сервером. Проверьте интернет.');
+    } on http.ClientException {
+      _message('Нет связи с сервером. Проверьте интернет.');
+    } on TimeoutException {
+      _message('Сервер долго не отвечает. Попробуйте позже.');
+    } on HttpException catch (e) {
+      _message('Обновление недоступно (${e.message})');
+    } catch (e) {
+      debugPrint('Ошибка обновления: $e');
+      _message('Не удалось обновить приложение');
+    } finally {
+      _updating = false;
+    }
+  }
+
+  /// Скачивает APK во временную папку, показывая окно с прогрессом.
+  Future<File> _downloadApk(int version) async {
+    if (!mounted) throw StateError('Экран закрыт');
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    final progress = ValueNotifier<double?>(null);
+    final navigator = Navigator.of(context, rootNavigator: true);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: const Text('Загрузка обновления'),
+          content: ValueListenableBuilder<double?>(
+            valueListenable: progress,
+            builder: (_, value, __) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinearProgressIndicator(value: value),
+                const SizedBox(height: 12),
+                Text(value == null ? 'Подождите…' : '${(value * 100).floor()}%'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final client = http.Client();
+    IOSink? sink;
+    try {
+      final dir = await getTemporaryDirectory();
+      final response = await client
+          .send(http.Request('GET', Uri.parse('$releaseUrl/app-release.apk')))
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        throw HttpException('HTTP ${response.statusCode}');
+      }
+      final total = response.contentLength ?? 0;
+      final file = File('${dir.path}/chevau-$version.apk');
+      sink = file.openWrite();
+      var received = 0;
+      // Таймаут срабатывает, если данные перестали приходить.
+      await sink.addStream(
+        response.stream.timeout(const Duration(seconds: 30)).map((chunk) {
+          received += chunk.length;
+          if (total > 0) progress.value = (received / total).clamp(0.0, 1.0);
+          return chunk;
+        }),
+      );
+      await sink.close();
+      sink = null;
+      if (total > 0 && received != total) {
+        throw const HttpException('файл скачан не полностью');
+      }
+      return file;
+    } finally {
+      // При ошибке закрываем файл, не подменяя исходное исключение.
+      await sink?.close().catchError((_) {});
+      client.close();
+      navigator.pop();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      drawer: Drawer(
+        child: Builder(
+          builder: (drawerContext) => ListView(
+            padding: EdgeInsets.zero,
+            children: [
+              const DrawerHeader(
+                child: Text('ЧеВау', style: TextStyle(fontSize: 24)),
+              ),
+              ListTile(
+                leading: const Icon(Icons.system_update),
+                title: const Text('Обновить приложение'),
+                onTap: () {
+                  Navigator.pop(drawerContext);
+                  _updateApp();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.settings),
+                title: const Text('Настройки'),
+                subtitle: const Text('В разработке'),
+                enabled: false,
+              ),
+            ],
+          ),
+        ),
+      ),
       appBar: AppBar(
         title: const Text('ЧеВау'),
         actions: [
