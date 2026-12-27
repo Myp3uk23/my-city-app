@@ -10,8 +10,9 @@ import 'package:url_launcher/url_launcher.dart';
 const dataUrl =
     'https://raw.githubusercontent.com/Myp3uk23/city-data/refs/heads/main/places.json';
 
-/// Как часто ходить за новыми данными: 12 часов = два раза в день.
-const refreshInterval = Duration(hours: 12);
+/// Как часто ходить за новыми данными.
+/// 5 минут для тестов; перед релизом вернуть Duration(hours: 12).
+const refreshInterval = Duration(minutes: 5);
 
 void main() => runApp(const ChevauApp());
 
@@ -22,18 +23,25 @@ class ChevauApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
         title: 'ЧеВау',
         theme: ThemeData(colorSchemeSeed: Colors.teal),
+        darkTheme: ThemeData(
+          colorSchemeSeed: Colors.teal,
+          brightness: Brightness.dark,
+        ),
+        themeMode: ThemeMode.system,
         home: const HomeScreen(),
       );
 }
 
 class News {
-  News(this.title, this.date, this.body);
+  News(this.title, this.date, this.body, {this.image});
   final String title, date, body;
+  final String? image;
 }
 
 class Place {
-  Place(this.name, this.point, this.description);
+  Place(this.name, this.point, this.description, {this.image});
   final String name, description;
+  final String? image;
   final LatLng point;
 }
 
@@ -48,9 +56,15 @@ class CityData {
     final json = jsonDecode(source) as Map<String, dynamic>;
     String text(Object? v) => v?.toString() ?? '';
 
+    String? imageUrl(Object? v) {
+      final url = text(v).trim();
+      return url.isEmpty ? null : url;
+    }
+
     final news = [
       for (final n in (json['news'] as List).whereType<Map>())
-        News(text(n['title']), text(n['date']), text(n['body'])),
+        News(text(n['title']), text(n['date']), text(n['body']),
+            image: imageUrl(n['image'])),
     ]..sort((a, b) => b.date.compareTo(a.date));
 
     final places = <Place>[];
@@ -60,8 +74,9 @@ class CityData {
       if (lat == null || lon == null || lat.abs() > 90 || lon.abs() > 180) {
         continue;
       }
-      places.add(
-          Place(text(p['name']), LatLng(lat, lon), text(p['description'])));
+      places.add(Place(
+          text(p['name']), LatLng(lat, lon), text(p['description']),
+          image: imageUrl(p['image'])));
     }
     return CityData(news, places);
   }
@@ -103,7 +118,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) _load();
   }
 
-  Future<void> _load() async {
+  /// force: true — загрузить сейчас, не дожидаясь refreshInterval.
+  Future<void> _load({bool force = false}) async {
     if (_loading) return;
     setState(() => _loading = true);
     final prefs = await SharedPreferences.getInstance();
@@ -125,7 +141,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final age = _fetchedAt == null
         ? null
         : DateTime.now().difference(_fetchedAt!);
-    if (age == null || age.isNegative || age >= refreshInterval) {
+    if (force || age == null || age.isNegative || age >= refreshInterval) {
       try {
         final response = await http
             .get(Uri.parse(dataUrl))
@@ -150,7 +166,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('ЧеВау')),
+      appBar: AppBar(
+        title: const Text('ЧеВау'),
+        actions: [
+          IconButton(
+            tooltip: 'Обновить',
+            icon: const Icon(Icons.refresh),
+            onPressed: _loading ? null : () => _load(force: true),
+          ),
+        ],
+      ),
       body: Column(
         children: [
           if (_loading) const LinearProgressIndicator(),
@@ -192,11 +217,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         children: [
           const Text('Нет данных. Проверьте интернет.'),
           const SizedBox(height: 12),
-          FilledButton(onPressed: _load, child: const Text('Повторить')),
+          FilledButton(
+            onPressed: () => _load(force: true),
+            child: const Text('Повторить'),
+          ),
         ],
       ),
     );
   }
+}
+
+class RemoteImage extends StatelessWidget {
+  const RemoteImage(this.url, {super.key});
+  final String url;
+
+  @override
+  Widget build(BuildContext context) => Image.network(
+        url,
+        fit: BoxFit.cover,
+        height: 180,
+        width: double.infinity,
+        errorBuilder: (_, __, ___) => const SizedBox(),
+      );
 }
 
 class NewsTab extends StatelessWidget {
@@ -211,10 +253,17 @@ class NewsTab extends StatelessWidget {
       itemCount: news.length,
       itemBuilder: (context, i) {
         final n = news[i];
+        final image = n.image;
         return Card(
-          child: ListTile(
-            title: Text(n.title),
-            subtitle: Text('${n.date}\n\n${n.body}'),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            children: [
+              if (image != null && image.isNotEmpty) RemoteImage(image),
+              ListTile(
+                title: Text(n.title),
+                subtitle: Text('${n.date}\n\n${n.body}'),
+              ),
+            ],
           ),
         );
       },
@@ -230,23 +279,31 @@ class MapTab extends StatelessWidget {
       launchUrl(uri, mode: LaunchMode.externalApplication);
 
   void _showPlace(BuildContext context, Place p) {
+    final image = p.image;
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
       builder: (_) => SafeArea(
         child: SingleChildScrollView(
-          child: ListTile(
-            title: Text(p.name),
-            subtitle: Text(p.description),
-            trailing: IconButton(
-              tooltip: 'Открыть на OpenStreetMap',
-              icon: const Icon(Icons.open_in_new),
-              onPressed: () => _open(Uri.https('www.openstreetmap.org', '/', {
-                'mlat': '${p.point.latitude}',
-                'mlon': '${p.point.longitude}',
-              })),
-            ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (image != null && image.isNotEmpty) RemoteImage(image),
+              ListTile(
+                title: Text(p.name),
+                subtitle: Text(p.description),
+                trailing: IconButton(
+                  tooltip: 'Открыть на OpenStreetMap',
+                  icon: const Icon(Icons.open_in_new),
+                  onPressed: () =>
+                      _open(Uri.https('www.openstreetmap.org', '/', {
+                    'mlat': '${p.point.latitude}',
+                    'mlon': '${p.point.longitude}',
+                  })),
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -267,6 +324,10 @@ class MapTab extends StatelessWidget {
           urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
           // Требование OSM: замените на applicationId вашего приложения.
           userAgentPackageName: 'com.example.chevau',
+          // Затемняем тайлы в тёмной теме.
+          tileBuilder: Theme.of(context).brightness == Brightness.dark
+              ? darkModeTileBuilder
+              : null,
         ),
         MarkerLayer(
           markers: [
