@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:video_player/video_player.dart';
 
 const dataUrl =
     'https://raw.githubusercontent.com/Myp3uk23/city-data/refs/heads/main/places.json';
@@ -33,9 +34,28 @@ class ChevauApp extends StatelessWidget {
 }
 
 class News {
-  News(this.title, this.date, this.body, {this.image});
+  News(this.title, this.date, this.body, {this.image, this.video});
   final String title, date, body;
-  final String? image;
+  final String? image, video;
+
+  DateTime? get publishedAt {
+    final d = DateTime.tryParse(date);
+    return d != null && d.isUtc ? d.toLocal() : d;
+  }
+
+  /// «27 декабря 2026, 12:30»
+  String get formattedDate {
+    final d = publishedAt;
+    if (d == null) return date;
+    const months = [
+      'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+      'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря',
+    ];
+    final day = '${d.day} ${months[d.month - 1]} ${d.year}';
+    if (!date.contains(':')) return day; // дата без времени
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '$day, ${two(d.hour)}:${two(d.minute)}';
+  }
 }
 
 class Place {
@@ -46,7 +66,8 @@ class Place {
 }
 
 class CityData {
-  CityData(this.news, this.places);
+  CityData(this.news, this.places, {this.cityImage});
+  final String? cityImage;
   final List<News> news;
   final List<Place> places;
 
@@ -64,8 +85,12 @@ class CityData {
     final news = [
       for (final n in (json['news'] as List).whereType<Map>())
         News(text(n['title']), text(n['date']), text(n['body']),
-            image: imageUrl(n['image'])),
-    ]..sort((a, b) => b.date.compareTo(a.date));
+            image: imageUrl(n['image']), video: imageUrl(n['video'])),
+    ];
+    // Новые сверху; записи без распознанной даты — в конце.
+    final oldest = DateTime.fromMillisecondsSinceEpoch(0);
+    news.sort((a, b) =>
+        (b.publishedAt ?? oldest).compareTo(a.publishedAt ?? oldest));
 
     final places = <Place>[];
     for (final p in (json['places'] as List).whereType<Map>()) {
@@ -78,7 +103,7 @@ class CityData {
           text(p['name']), LatLng(lat, lon), text(p['description']),
           image: imageUrl(p['image'])));
     }
-    return CityData(news, places);
+    return CityData(news, places, cityImage: imageUrl(json['cityImage']));
   }
 }
 
@@ -188,9 +213,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: IndexedStack(
               index: _tab,
               children: [
-                _needData((d) => NewsTab(d.news)),
+                _needData((d) => NewsTab(d.news, active: _tab == 0)),
                 _needData((d) => MapTab(d.places)),
-                const AboutTab(),
+                AboutTab(imageUrl: _data?.cityImage),
               ],
             ),
           ),
@@ -241,9 +266,116 @@ class RemoteImage extends StatelessWidget {
       );
 }
 
+class NewsVideo extends StatefulWidget {
+  const NewsVideo(this.url, {required this.active, super.key});
+  final String url;
+  final bool active;
+
+  @override
+  State<NewsVideo> createState() => _NewsVideoState();
+}
+
+class _NewsVideoState extends State<NewsVideo> {
+  VideoPlayerController? _controller;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _init();
+  }
+
+  Future<void> _init() async {
+    VideoPlayerController? controller;
+    try {
+      controller = VideoPlayerController.networkUrl(Uri.parse(widget.url));
+      _controller = controller;
+      await controller.initialize();
+    } catch (e) {
+      debugPrint('Ошибка видео: $e');
+      _failed = true;
+    }
+    if (mounted && _controller == controller) setState(() {});
+  }
+
+  void _retry() {
+    _controller?.dispose();
+    setState(() {
+      _controller = null;
+      _failed = false;
+    });
+    _init();
+  }
+
+  // Ушли на другую вкладку — ставим на паузу.
+  @override
+  void didUpdateWidget(NewsVideo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.active) _controller?.pause();
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _toggle(VideoPlayerController c) async {
+    if (c.value.isPlaying) {
+      await c.pause();
+    } else {
+      if (c.value.position >= c.value.duration) await c.seekTo(Duration.zero);
+      if (mounted && widget.active) await c.play();
+    }
+  }
+
+  Widget _error() => TextButton.icon(
+        onPressed: _retry,
+        icon: const Icon(Icons.refresh),
+        label: const Text('Видео не загрузилось. Повторить'),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final c = _controller;
+    if (_failed) return _error();
+    if (c == null) return const SizedBox(height: 180);
+    return ValueListenableBuilder<VideoPlayerValue>(
+      valueListenable: c,
+      builder: (context, value, _) {
+        if (value.hasError) return _error();
+        if (!value.isInitialized) {
+          return const SizedBox(
+            height: 180,
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
+        return Column(
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 400),
+              child: AspectRatio(
+                aspectRatio: value.aspectRatio,
+                child: VideoPlayer(c),
+              ),
+            ),
+            VideoProgressIndicator(c, allowScrubbing: true),
+            IconButton(
+              tooltip: value.isPlaying ? 'Пауза' : 'Воспроизвести',
+              icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
+              onPressed: () => _toggle(c),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
 class NewsTab extends StatelessWidget {
-  const NewsTab(this.news, {super.key});
+  const NewsTab(this.news, {required this.active, super.key});
   final List<News> news;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
@@ -254,6 +386,7 @@ class NewsTab extends StatelessWidget {
       itemBuilder: (context, i) {
         final n = news[i];
         final image = n.image;
+        final video = n.video;
         return Card(
           clipBehavior: Clip.antiAlias,
           child: Column(
@@ -261,8 +394,10 @@ class NewsTab extends StatelessWidget {
               if (image != null && image.isNotEmpty) RemoteImage(image),
               ListTile(
                 title: Text(n.title),
-                subtitle: Text('${n.date}\n\n${n.body}'),
+                subtitle: Text('${n.formattedDate}\n\n${n.body}'),
               ),
+              if (video != null && video.isNotEmpty)
+                NewsVideo(video, active: active, key: ValueKey(video)),
             ],
           ),
         );
@@ -321,9 +456,9 @@ class MapTab extends StatelessWidget {
       ),
       children: [
         TileLayer(
-          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-          // Требование OSM: замените на applicationId вашего приложения.
-          userAgentPackageName: 'com.example.chevau',
+          urlTemplate:
+              'https://core-renderer-tiles.maps.yandex.net/tiles?l=map&x={x}&y={y}&z={z}&scale=1&lang=ru_RU&projection=web_mercator',
+          userAgentPackageName: 'ru.chevau.chevau',
           // Затемняем тайлы в тёмной теме.
           tileBuilder: Theme.of(context).brightness == Brightness.dark
               ? darkModeTileBuilder
@@ -346,9 +481,8 @@ class MapTab extends StatelessWidget {
           ],
         ),
         SimpleAttributionWidget(
-          source: const Text('OpenStreetMap contributors'),
-          onTap: () =>
-              _open(Uri.parse('https://www.openstreetmap.org/copyright')),
+          source: const Text('© Яндекс'),
+          onTap: () => _open(Uri.parse('https://yandex.ru/maps')),
         ),
       ],
     );
@@ -356,15 +490,26 @@ class MapTab extends StatelessWidget {
 }
 
 class AboutTab extends StatelessWidget {
-  const AboutTab({super.key});
+  const AboutTab({this.imageUrl, super.key});
+  final String? imageUrl;
 
   @override
-  Widget build(BuildContext context) => const SingleChildScrollView(
-        padding: EdgeInsets.all(16),
-        child: Text(
-          'Здесь будет рассказ о городе: история, достопримечательности '
-          'и полезная информация для жителей и гостей.',
-          style: TextStyle(fontSize: 16, height: 1.5),
-        ),
-      );
+  Widget build(BuildContext context) {
+    final image = imageUrl;
+    return SingleChildScrollView(
+      child: Column(
+        children: [
+          if (image != null && image.isNotEmpty) RemoteImage(image),
+          const Padding(
+            padding: EdgeInsets.all(16),
+            child: Text(
+              'Здесь будет рассказ о городе: история, достопримечательности '
+              'и полезная информация для жителей и гостей.',
+              style: TextStyle(fontSize: 16, height: 1.5),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
