@@ -76,7 +76,8 @@ class Place {
 }
 
 class CityData {
-  CityData(this.news, this.places, {this.cityImage});
+  CityData(this.news, this.places, {this.cityImage, this.version = 0});
+  final int version;
   final String? cityImage;
   final List<News> news;
   final List<Place> places;
@@ -113,7 +114,9 @@ class CityData {
           text(p['name']), LatLng(lat, lon), text(p['description']),
           image: imageUrl(p['image'])));
     }
-    return CityData(news, places, cityImage: imageUrl(json['cityImage']));
+    return CityData(news, places,
+        cityImage: imageUrl(json['cityImage']),
+        version: int.tryParse(text(json['version'])) ?? 0);
   }
 }
 
@@ -185,11 +188,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           throw Exception('HTTP ${response.statusCode}');
         }
         final body = utf8.decode(response.bodyBytes);
-        _data = CityData.parse(body); // сначала проверяем, потом кэшируем
-        _fetchedAt = DateTime.now();
+        final fresh = CityData.parse(body); // сначала проверяем
         _failed = false;
-        await prefs.setString(_cacheKey, body);
-        await prefs.setInt(_timeKey, _fetchedAt!.millisecondsSinceEpoch);
+        // Сразу после публикации GitHub может отдавать старую копию файла.
+        final stale = fresh.version < _publishedVersion &&
+            DateTime.now().isBefore(_publishedUntil!);
+        if (!stale) {
+          _data = fresh;
+          _fetchedAt = DateTime.now();
+          await prefs.setString(_cacheKey, body);
+          await prefs.setInt(_timeKey, _fetchedAt!.millisecondsSinceEpoch);
+        }
       } catch (e) {
         debugPrint('Ошибка загрузки: $e');
         _failed = true;
@@ -199,6 +208,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   bool _updating = false;
+  bool _publishOpen = false;
+  int _publishedVersion = 0;
+  DateTime? _publishedUntil;
+
+  Future<void> _openPublish() async {
+    setState(() => _publishOpen = true); // ставит видео в ленте на паузу
+    final body = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const PublishScreen()),
+    );
+    if (!mounted) return;
+    setState(() => _publishOpen = false);
+    if (body == null) return;
+    _message('Новость опубликована');
+
+    // Показываем отправленный файл сразу и кладём его в кэш.
+    final data = CityData.parse(body);
+    _publishedVersion = data.version;
+    _publishedUntil = DateTime.now().add(const Duration(minutes: 10));
+    setState(() {
+      _data = data;
+      _fetchedAt = DateTime.now();
+      _tab = 0;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_cacheKey, body);
+    await prefs.setInt(_timeKey, _fetchedAt!.millisecondsSinceEpoch);
+    if (mounted) await _load(force: true);
+  }
 
   void _message(String text) {
     if (!mounted) return;
@@ -340,6 +377,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   _updateApp();
                 },
               ),
+              ListTile(
+                leading: const Icon(Icons.add_circle_outline),
+                title: const Text('Опубликовать новость'),
+                onTap: () {
+                  Navigator.pop(drawerContext);
+                  _openPublish();
+                },
+              ),
               const ListTile(
                 leading: Icon(Icons.favorite),
                 title: Text('Любимые места'),
@@ -378,7 +423,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: IndexedStack(
               index: _tab,
               children: [
-                _needData((d) => NewsTab(d.news, active: _tab == 0)),
+                _needData((d) => NewsTab(d.news, active: _tab == 0 && !_publishOpen)),
                 _needData((d) => MapTab(d.places)),
                 AboutTab(imageUrl: _data?.cityImage),
               ],
@@ -412,6 +457,195 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: const Text('Повторить'),
           ),
         ],
+      ),
+    );
+  }
+}
+
+const contentsUrl =
+    'https://api.github.com/repos/Myp3uk23/city-data/contents/places.json';
+
+/// Ошибка с готовым текстом для пользователя.
+class PublishError implements Exception {
+  const PublishError(this.message);
+  final String message;
+}
+
+/// Добавляет новость в places.json и возвращает новое содержимое файла.
+/// Токен используется только в заголовках, не сохраняется и не логируется.
+Future<String> publishNews(String token, Map<String, String> item) async {
+  final uri = Uri.parse(contentsUrl);
+  final headers = {
+    'Authorization': 'Bearer $token',
+    'Accept': 'application/vnd.github+json',
+  };
+  void check(http.Response response) {
+    final code = response.statusCode;
+    if (code == 200 || code == 201) return;
+    throw PublishError(switch (code) {
+      401 || 403 || 404 => 'Неверный токен или нет прав',
+      409 => 'Файл изменился, попробуйте ещё раз',
+      _ => 'GitHub вернул ошибку $code',
+    });
+  }
+
+  const timeout = Duration(seconds: 20);
+  final got = await http.get(uri, headers: headers).timeout(timeout);
+  check(got);
+  final file = jsonDecode(utf8.decode(got.bodyBytes)) as Map<String, dynamic>;
+  final encoded = (file['content'] as String).replaceAll(RegExp(r'\s'), '');
+  final json =
+      jsonDecode(utf8.decode(base64Decode(encoded))) as Map<String, dynamic>;
+
+  (json['news'] as List).insert(0, item);
+  json['version'] = (int.tryParse('${json['version']}') ?? 0) + 1;
+  final updated = const JsonEncoder.withIndent('  ').convert(json);
+
+  final put = await http
+      .put(uri,
+          headers: headers,
+          body: jsonEncode({
+            'message': 'Publish news from app',
+            'content': base64Encode(utf8.encode(updated)),
+            'sha': file['sha'],
+          }))
+      .timeout(timeout);
+  check(put);
+  return updated;
+}
+
+class PublishScreen extends StatefulWidget {
+  const PublishScreen({super.key});
+
+  @override
+  State<PublishScreen> createState() => _PublishScreenState();
+}
+
+class _PublishScreenState extends State<PublishScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _title = TextEditingController();
+  final _body = TextEditingController();
+  final _image = TextEditingController();
+  final _video = TextEditingController();
+  final _token = TextEditingController();
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    for (final c in [_title, _body, _image, _video, _token]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _publish() async {
+    if (_busy || !_formKey.currentState!.validate()) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final image = _image.text.trim();
+    final video = _video.text.trim();
+    try {
+      final updated = await publishNews(_token.text.trim(), {
+        'title': _title.text.trim(),
+        'date': DateTime.now().toIso8601String().substring(0, 19),
+        'body': _body.text.trim(),
+        if (image.isNotEmpty) 'image': image,
+        if (video.isNotEmpty) 'video': video,
+      });
+      if (mounted) Navigator.of(context).pop(updated);
+      return;
+    } on PublishError catch (e) {
+      _error = e.message;
+    } on SocketException {
+      _error = 'Нет подключения к интернету';
+    } on http.ClientException {
+      _error = 'Нет подключения к интернету';
+    } on TimeoutException {
+      _error = 'Сервер не отвечает. Перед повтором проверьте ленту: '
+          'новость могла уже опубликоваться.';
+    } catch (_) {
+      // Подробности не выводим: в них может оказаться токен.
+      _error = 'Не удалось опубликовать. Проверьте токен и файл places.json.';
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  Widget _field(
+    TextEditingController controller,
+    String label, {
+    bool isRequired = false,
+    bool link = false,
+    bool secret = false,
+    int lines = 1,
+  }) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: TextFormField(
+          controller: controller,
+          enabled: !_busy,
+          obscureText: secret,
+          enableSuggestions: !secret,
+          autocorrect: !secret && !link,
+          minLines: lines,
+          maxLines: lines == 1 ? 1 : 12,
+          keyboardType: link ? TextInputType.url : null,
+          decoration: InputDecoration(
+            labelText: label,
+            border: const OutlineInputBorder(),
+          ),
+          validator: (value) {
+            final v = (value ?? '').trim();
+            if (isRequired && v.isEmpty) return 'Заполните поле';
+            if (link && v.isNotEmpty && !v.startsWith('https://')) {
+              return 'Ссылка должна начинаться с https://';
+            }
+            return null;
+          },
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_busy,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Опубликовать новость')),
+        body: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Form(
+            key: _formKey,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _field(_title, 'Заголовок', isRequired: true),
+                _field(_body, 'Текст новости', isRequired: true, lines: 5),
+                _field(_image, 'Ссылка на картинку', link: true),
+                _field(_video, 'Ссылка на видео', link: true),
+                _field(_token, 'Токен', isRequired: true, secret: true),
+                if (_error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Text(_error!,
+                        style: TextStyle(
+                            color: Theme.of(context).colorScheme.error)),
+                  ),
+                FilledButton(
+                  onPressed: _busy ? null : _publish,
+                  child: _busy
+                      ? const SizedBox.square(
+                          dimension: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('Опубликовать'),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
