@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -471,6 +472,52 @@ class PublishError implements Exception {
   final String message;
 }
 
+void checkGitHub(http.Response response) {
+  final code = response.statusCode;
+  if (code == 200 || code == 201) return;
+  throw PublishError(switch (code) {
+    401 || 403 || 404 => 'Неверный токен или нет прав',
+    409 => 'Файл изменился, попробуйте ещё раз',
+    413 => 'Фото слишком большое',
+    _ => 'GitHub вернул ошибку $code',
+  });
+}
+
+const maxPhotoBytes = 5 * 1024 * 1024;
+
+/// Загружает фото в папку news и возвращает прямую ссылку на него.
+Future<String> uploadPhoto(String token, XFile photo) async {
+  final bytes = await photo.readAsBytes();
+  if (bytes.length > maxPhotoBytes) {
+    throw const PublishError('Фото слишком большое, выберите другое');
+  }
+  // Прозрачные PNG при сжатии остаются PNG.
+  final isPng = bytes.length > 1 && bytes[0] == 0x89 && bytes[1] == 0x50;
+  final name =
+      'img_${DateTime.now().millisecondsSinceEpoch}.${isPng ? 'png' : 'jpg'}';
+  final uri = Uri.parse(
+      'https://api.github.com/repos/Myp3uk23/city-data/contents/news/$name');
+  try {
+    final response = await http
+        .put(uri,
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Accept': 'application/vnd.github+json',
+            },
+            body: jsonEncode({
+              'message': 'Upload image from app',
+              'content': base64Encode(bytes),
+            }))
+        .timeout(const Duration(seconds: 60));
+    checkGitHub(response);
+    final json = jsonDecode(utf8.decode(response.bodyBytes));
+    return json['content']['download_url'] as String;
+  } on TimeoutException {
+    throw const PublishError(
+        'Фото загружается слишком долго. Проверьте интернет и повторите.');
+  }
+}
+
 /// Добавляет новость в places.json и возвращает новое содержимое файла.
 /// Токен используется только в заголовках, не сохраняется и не логируется.
 Future<String> publishNews(String token, Map<String, String> item) async {
@@ -479,19 +526,9 @@ Future<String> publishNews(String token, Map<String, String> item) async {
     'Authorization': 'Bearer $token',
     'Accept': 'application/vnd.github+json',
   };
-  void check(http.Response response) {
-    final code = response.statusCode;
-    if (code == 200 || code == 201) return;
-    throw PublishError(switch (code) {
-      401 || 403 || 404 => 'Неверный токен или нет прав',
-      409 => 'Файл изменился, попробуйте ещё раз',
-      _ => 'GitHub вернул ошибку $code',
-    });
-  }
-
   const timeout = Duration(seconds: 20);
   final got = await http.get(uri, headers: headers).timeout(timeout);
-  check(got);
+  checkGitHub(got);
   final file = jsonDecode(utf8.decode(got.bodyBytes)) as Map<String, dynamic>;
   final encoded = (file['content'] as String).replaceAll(RegExp(r'\s'), '');
   final json =
@@ -510,7 +547,7 @@ Future<String> publishNews(String token, Map<String, String> item) async {
             'sha': file['sha'],
           }))
       .timeout(timeout);
-  check(put);
+  checkGitHub(put);
   return updated;
 }
 
@@ -529,7 +566,70 @@ class _PublishScreenState extends State<PublishScreen> {
   final _video = TextEditingController();
   final _token = TextEditingController();
   bool _busy = false;
+  bool _picking = false;
   String? _error;
+  XFile? _photo;
+  String? _photoUrl; // уже загруженное фото, чтобы не слать его повторно
+
+  Future<void> _pickPhoto() async {
+    if (_picking) return;
+    setState(() => _picking = true);
+    try {
+      final photo = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1200,
+        maxHeight: 1200,
+        imageQuality: 80,
+      );
+      if (mounted && photo != null) {
+        setState(() {
+          _photo = photo;
+          _photoUrl = null;
+          _error = null;
+        });
+      }
+    } catch (e) {
+      debugPrint('Ошибка выбора фото: $e');
+      if (mounted) setState(() => _error = 'Не удалось открыть фото');
+    } finally {
+      if (mounted) setState(() => _picking = false);
+    }
+  }
+
+  List<Widget> _photoSection() {
+    final photo = _photo;
+    return [
+      if (photo != null) ...[
+        ClipRRect(
+          borderRadius: BorderRadius.circular(8),
+          child: Image.file(
+            File(photo.path),
+            height: 180,
+            width: double.infinity,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => const Text('Нет превью'),
+          ),
+        ),
+        TextButton.icon(
+          onPressed: _busy || _picking
+              ? null
+              : () => setState(() {
+                    _photo = null;
+                    _photoUrl = null;
+                  }),
+          icon: const Icon(Icons.delete_outline),
+          label: const Text('Убрать фото'),
+        ),
+      ],
+      OutlinedButton.icon(
+        onPressed: _busy || _picking ? null : _pickPhoto,
+        icon: const Icon(Icons.photo_library),
+        label: const Text('Выбрать фото'),
+      ),
+      const SizedBox(height: 12),
+      if (photo == null) _field(_image, 'Или ссылка на картинку', link: true),
+    ];
+  }
 
   @override
   void dispose() {
@@ -540,16 +640,21 @@ class _PublishScreenState extends State<PublishScreen> {
   }
 
   Future<void> _publish() async {
-    if (_busy || !_formKey.currentState!.validate()) return;
+    if (_busy || _picking || !_formKey.currentState!.validate()) return;
     FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
       _error = null;
     });
-    final image = _image.text.trim();
+    var image = _image.text.trim();
     final video = _video.text.trim();
     try {
-      final updated = await publishNews(_token.text.trim(), {
+      final token = _token.text.trim();
+      final photo = _photo;
+      if (photo != null) {
+        image = _photoUrl ??= await uploadPhoto(token, photo);
+      }
+      final updated = await publishNews(token, {
         'title': _title.text.trim(),
         'date': DateTime.now().toIso8601String().substring(0, 19),
         'body': _body.text.trim(),
@@ -623,7 +728,7 @@ class _PublishScreenState extends State<PublishScreen> {
               children: [
                 _field(_title, 'Заголовок', isRequired: true),
                 _field(_body, 'Текст новости', isRequired: true, lines: 5),
-                _field(_image, 'Ссылка на картинку', link: true),
+                ..._photoSection(),
                 _field(_video, 'Ссылка на видео', link: true),
                 _field(_token, 'Токен', isRequired: true, secret: true),
                 if (_error != null)
@@ -634,7 +739,7 @@ class _PublishScreenState extends State<PublishScreen> {
                             color: Theme.of(context).colorScheme.error)),
                   ),
                 FilledButton(
-                  onPressed: _busy ? null : _publish,
+                  onPressed: _busy || _picking ? null : _publish,
                   child: _busy
                       ? const SizedBox.square(
                           dimension: 20,
