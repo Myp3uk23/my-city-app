@@ -214,6 +214,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   bool _updating = false;
   bool _publishOpen = false;
+  bool _detailOpen = false;
+
+  Future<void> _openNews(List<News> news, int index) async {
+    setState(() => _detailOpen = true); // ставит видео в ленте на паузу
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        // Копия списка: фоновое обновление не собьёт порядок.
+        builder: (_) => NewsDetailScreen(List.of(news), initialIndex: index),
+      ),
+    );
+    if (mounted) setState(() => _detailOpen = false);
+  }
   int _publishedVersion = 0;
   DateTime? _publishedUntil;
 
@@ -428,7 +440,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: IndexedStack(
               index: _tab,
               children: [
-                _needData((d) => NewsTab(d.news, active: _tab == 0 && !_publishOpen)),
+                _needData((d) => NewsTab(
+                      d.news,
+                      active: _tab == 0 && !_publishOpen && !_detailOpen,
+                      onOpen: (i) => _openNews(d.news, i),
+                    )),
                 _needData((d) => MapTab(d.places)),
                 AboutTab(imageUrl: _data?.cityImage),
               ],
@@ -1190,9 +1206,11 @@ class _FullscreenVideoState extends State<FullscreenVideo> {
 }
 
 class NewsTab extends StatelessWidget {
-  const NewsTab(this.news, {required this.active, super.key});
+  const NewsTab(this.news,
+      {required this.active, required this.onOpen, super.key});
   final List<News> news;
   final bool active;
+  final ValueChanged<int> onOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -1206,7 +1224,9 @@ class NewsTab extends StatelessWidget {
         final video = n.video;
         return Card(
           clipBehavior: Clip.antiAlias,
-          child: Column(
+          child: InkWell(
+            onTap: () => onOpen(i),
+            child: Column(
             children: [
               if (image != null && image.isNotEmpty)
                 RemoteImage(image, wide: true),
@@ -1218,8 +1238,115 @@ class NewsTab extends StatelessWidget {
                 NewsVideo(video, active: active, key: ValueKey(video)),
             ],
           ),
+          ),
         );
       },
+    );
+  }
+}
+
+class NewsDetailScreen extends StatefulWidget {
+  const NewsDetailScreen(this.news, {required this.initialIndex, super.key});
+  final List<News> news;
+  final int initialIndex;
+
+  @override
+  State<NewsDetailScreen> createState() => _NewsDetailScreenState();
+}
+
+class _NewsDetailScreenState extends State<NewsDetailScreen> {
+  final _scroll = ScrollController();
+  late int _index = widget.initialIndex;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _show(int index) {
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    setState(() => _index = index);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final n = widget.news[_index];
+    final image = n.image;
+    final video = n.video;
+    final theme = Theme.of(context);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Новость')),
+      body: SingleChildScrollView(
+        controller: _scroll,
+        // Новый ключ пересоздаёт содержимое и освобождает старый плеер.
+        child: KeyedSubtree(
+          key: ValueKey(_index),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (image != null && image.isNotEmpty)
+                Image.network(
+                  image,
+                  width: double.infinity,
+                  fit: BoxFit.fitWidth,
+                  errorBuilder: (_, __, ___) => const SizedBox(),
+                ),
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(n.title, style: theme.textTheme.headlineSmall),
+                    const SizedBox(height: 8),
+                    Text(
+                      n.formattedDate,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(n.body,
+                        style: theme.textTheme.bodyLarge
+                            ?.copyWith(height: 1.5)),
+                  ],
+                ),
+              ),
+              if (video != null && video.isNotEmpty)
+                NewsVideo(video, active: true),
+            ],
+          ),
+        ),
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _index > 0 ? () => _show(_index - 1) : null,
+                  icon: const Icon(Icons.chevron_left),
+                  label: const Text('Предыдущая запись',
+                      textAlign: TextAlign.center),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _index < widget.news.length - 1
+                      ? () => _show(_index + 1)
+                      : null,
+                  icon: const Icon(Icons.chevron_right),
+                  iconAlignment: IconAlignment.end,
+                  label: const Text('Следующая запись',
+                      textAlign: TextAlign.center),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
