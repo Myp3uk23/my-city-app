@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:crop_your_image/crop_your_image.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
+import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:open_filex/open_filex.dart';
@@ -486,15 +490,11 @@ void checkGitHub(http.Response response) {
 const maxPhotoBytes = 5 * 1024 * 1024;
 
 /// Загружает фото в папку news и возвращает прямую ссылку на него.
-Future<String> uploadPhoto(String token, XFile photo) async {
-  final bytes = await photo.readAsBytes();
+Future<String> uploadPhoto(String token, Uint8List bytes) async {
   if (bytes.length > maxPhotoBytes) {
     throw const PublishError('Фото слишком большое, выберите другое');
   }
-  // Прозрачные PNG при сжатии остаются PNG.
-  final isPng = bytes.length > 1 && bytes[0] == 0x89 && bytes[1] == 0x50;
-  final name =
-      'img_${DateTime.now().millisecondsSinceEpoch}.${isPng ? 'png' : 'jpg'}';
+  final name = 'img_${DateTime.now().millisecondsSinceEpoch}.jpg';
   final uri = Uri.parse(
       'https://api.github.com/repos/Myp3uk23/city-data/contents/news/$name');
   try {
@@ -551,6 +551,151 @@ Future<String> publishNews(String token, Map<String, String> item) async {
   return updated;
 }
 
+typedef PhotoJob = ({Uint8List bytes, int maxSide, int quality});
+
+/// Поворачивает по EXIF, уменьшает, убирает метаданные и кодирует в JPEG.
+/// Запускается через compute, чтобы не подвешивать интерфейс.
+Uint8List preparePhoto(PhotoJob job) {
+  var picture = img.decodeImage(job.bytes);
+  if (picture == null) throw const FormatException('Неизвестный формат фото');
+  picture = img.bakeOrientation(picture);
+  if (picture.width > job.maxSide || picture.height > job.maxSide) {
+    final landscape = picture.width >= picture.height;
+    picture = img.copyResize(
+      picture,
+      width: landscape ? job.maxSide : null,
+      height: landscape ? null : job.maxSide,
+      interpolation: img.Interpolation.average,
+    );
+  }
+  if (picture.hasAlpha) {
+    // В JPEG нет прозрачности: подкладываем белый фон.
+    final white = img.Image(width: picture.width, height: picture.height);
+    img.fill(white, color: img.ColorRgb8(255, 255, 255));
+    picture = img.compositeImage(white, picture);
+  }
+  picture.exif = img.ExifData(); // в том числе место съёмки
+  return img.encodeJpg(picture, quality: job.quality);
+}
+
+/// Возвращает обрезанное или исходное фото; null — отмена.
+class CropScreen extends StatefulWidget {
+  const CropScreen(this.image, {super.key});
+  final Uint8List image;
+
+  @override
+  State<CropScreen> createState() => _CropScreenState();
+}
+
+class _CropScreenState extends State<CropScreen> {
+  static const _ratios = <String, double?>{
+    '16:9': 16 / 9,
+    '4:3': 4 / 3,
+    '1:1': 1,
+    'Свободно': null,
+  };
+
+  CropController _controller = CropController();
+  String _ratio = '16:9';
+  CropStatus _status = CropStatus.loading;
+
+  void _reset() => setState(() {
+        _controller = CropController();
+        _ratio = '16:9';
+        _status = CropStatus.loading;
+      });
+
+  void _onCropped(CropResult result) {
+    if (!mounted) return;
+    if (result is CropSuccess) {
+      Navigator.of(context).pop(result.croppedImage);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Не удалось обрезать фото')),
+      );
+      _reset();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ready = _status == CropStatus.ready;
+    final cropping = _status == CropStatus.cropping;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Обрезка фото'),
+        actions: [
+          TextButton(
+            onPressed: cropping ? null : _reset,
+            child: const Text('Сбросить'),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              child: Crop(
+                key: ObjectKey(_controller),
+                image: widget.image,
+                controller: _controller,
+                aspectRatio: 16 / 9,
+                interactive: true,
+                baseColor: Colors.black,
+                onCropped: _onCropped,
+                // Статус может прийти во время построения кадра.
+                onStatusChanged: (status) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) setState(() => _status = status);
+                  });
+                  WidgetsBinding.instance.ensureVisualUpdate();
+                },
+              ),
+            ),
+            if (cropping) const LinearProgressIndicator(),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final entry in _ratios.entries)
+                  ChoiceChip(
+                    label: Text(entry.key),
+                    selected: _ratio == entry.key,
+                    onSelected: ready
+                        ? (_) {
+                            setState(() => _ratio = entry.key);
+                            _controller.aspectRatio = entry.value;
+                          }
+                        : null,
+                  ),
+              ],
+            ),
+            TextButton(
+              onPressed: cropping
+                  ? null
+                  : () => Navigator.of(context).pop(widget.image),
+              child: const Text('Пропустить обрезку'),
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Отмена'),
+                ),
+                FilledButton(
+                  onPressed: ready ? () => _controller.crop() : null,
+                  child: const Text('Готово'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class PublishScreen extends StatefulWidget {
   const PublishScreen({super.key});
 
@@ -568,22 +713,32 @@ class _PublishScreenState extends State<PublishScreen> {
   bool _busy = false;
   bool _picking = false;
   String? _error;
-  XFile? _photo;
+  Uint8List? _photo;
   String? _photoUrl; // уже загруженное фото, чтобы не слать его повторно
 
   Future<void> _pickPhoto() async {
     if (_picking) return;
     setState(() => _picking = true);
     try {
-      final photo = await ImagePicker().pickImage(
+      final picked = await ImagePicker().pickImage(
         source: ImageSource.gallery,
-        maxWidth: 1200,
-        maxHeight: 1200,
-        imageQuality: 80,
+        maxWidth: 2400, // запас качества для обрезки
+        maxHeight: 2400,
+        imageQuality: 95,
       );
-      if (mounted && photo != null) {
+      if (picked == null) return;
+      final source = await compute(preparePhoto,
+          (bytes: await picked.readAsBytes(), maxSide: 2400, quality: 95));
+      if (!mounted) return;
+      final cropped = await Navigator.of(context).push<Uint8List>(
+        MaterialPageRoute(builder: (_) => CropScreen(source)),
+      );
+      if (cropped == null) return; // отмена: прежнее фото остаётся
+      final result = await compute(
+          preparePhoto, (bytes: cropped, maxSide: 1200, quality: 80));
+      if (mounted) {
         setState(() {
-          _photo = photo;
+          _photo = result;
           _photoUrl = null;
           _error = null;
         });
@@ -602,12 +757,10 @@ class _PublishScreenState extends State<PublishScreen> {
       if (photo != null) ...[
         ClipRRect(
           borderRadius: BorderRadius.circular(8),
-          child: Image.file(
-            File(photo.path),
-            height: 180,
-            width: double.infinity,
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => const Text('Нет превью'),
+          // Так фото будет выглядеть в ленте.
+          child: AspectRatio(
+            aspectRatio: 16 / 9,
+            child: Image.memory(photo, fit: BoxFit.cover),
           ),
         ),
         TextButton.icon(
@@ -621,6 +774,7 @@ class _PublishScreenState extends State<PublishScreen> {
           label: const Text('Убрать фото'),
         ),
       ],
+      if (_picking) const LinearProgressIndicator(),
       OutlinedButton.icon(
         onPressed: _busy || _picking ? null : _pickPhoto,
         icon: const Icon(Icons.photo_library),
@@ -757,16 +911,19 @@ class _PublishScreenState extends State<PublishScreen> {
 }
 
 class RemoteImage extends StatelessWidget {
-  const RemoteImage(this.url, {super.key});
+  const RemoteImage(this.url, {this.wide = false, super.key});
   final String url;
+  final bool wide; // 16:9 по ширине вместо фиксированной высоты
 
   @override
-  Widget build(BuildContext context) => Image.network(
-        url,
-        fit: BoxFit.cover,
-        height: 180,
-        width: double.infinity,
-        errorBuilder: (_, __, ___) => const SizedBox(),
+  Widget build(BuildContext context) => LayoutBuilder(
+        builder: (context, constraints) => Image.network(
+          url,
+          fit: BoxFit.cover,
+          height: wide ? constraints.maxWidth * 9 / 16 : 180,
+          width: double.infinity,
+          errorBuilder: (_, __, ___) => const SizedBox(),
+        ),
       );
 }
 
@@ -1051,7 +1208,8 @@ class NewsTab extends StatelessWidget {
           clipBehavior: Clip.antiAlias,
           child: Column(
             children: [
-              if (image != null && image.isNotEmpty) RemoteImage(image),
+              if (image != null && image.isNotEmpty)
+                RemoteImage(image, wide: true),
               ListTile(
                 title: Text(n.title),
                 subtitle: Text('${n.formattedDate}\n\n${n.body}'),
