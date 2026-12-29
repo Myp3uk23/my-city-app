@@ -1255,68 +1255,89 @@ class NewsDetailScreen extends StatefulWidget {
 }
 
 class _NewsDetailScreenState extends State<NewsDetailScreen> {
-  final _scroll = ScrollController();
+  late final _pages = PageController(initialPage: widget.initialIndex);
   late int _index = widget.initialIndex;
 
   @override
   void dispose() {
-    _scroll.dispose();
+    _pages.dispose();
     super.dispose();
   }
 
-  void _show(int index) {
-    if (_scroll.hasClients) _scroll.jumpTo(0);
-    setState(() => _index = index);
-  }
+  void _goTo(int index) => _pages.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeInOut,
+      );
 
-  @override
-  Widget build(BuildContext context) {
-    final n = widget.news[_index];
+  // Невидимые страницы PageView уничтожаются, поэтому каждая
+  // новость открывается с самого верха.
+  Widget _page(BuildContext context, int i) {
+    final n = widget.news[i];
     final image = n.image;
     final video = n.video;
     final theme = Theme.of(context);
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('Новость')),
-      body: SingleChildScrollView(
-        controller: _scroll,
-        // Новый ключ пересоздаёт содержимое и освобождает старый плеер.
-        child: KeyedSubtree(
-          key: ValueKey(_index),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (image != null && image.isNotEmpty)
-                Image.network(
+    return SingleChildScrollView(
+      key: ValueKey(i),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (image != null && image.isNotEmpty)
+            GestureDetector(
+              onTap: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(builder: (_) => PhotoViewer(image)),
+              ),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.7,
+                ),
+                child: Image.network(
                   image,
                   width: double.infinity,
-                  fit: BoxFit.fitWidth,
+                  fit: BoxFit.contain,
                   errorBuilder: (_, __, ___) => const SizedBox(),
                 ),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(n.title, style: theme.textTheme.headlineSmall),
-                    const SizedBox(height: 8),
-                    Text(
-                      n.formattedDate,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(n.body,
-                        style: theme.textTheme.bodyLarge
-                            ?.copyWith(height: 1.5)),
-                  ],
-                ),
               ),
-              if (video != null && video.isNotEmpty)
-                NewsVideo(video, active: true),
-            ],
+            ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(n.title, style: theme.textTheme.headlineSmall),
+                const SizedBox(height: 8),
+                Text(
+                  n.formattedDate,
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 16),
+                Text(n.body,
+                    style: theme.textTheme.bodyLarge?.copyWith(height: 1.5)),
+              ],
+            ),
           ),
-        ),
+          // Плеер есть только у текущей страницы: при перелистывании
+          // старый освобождается, а новый инициализируется.
+          if (video != null && video.isNotEmpty)
+            i == _index
+                ? NewsVideo(video, active: true)
+                : const SizedBox(height: 180),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Новость')),
+      body: PageView.builder(
+        controller: _pages,
+        itemCount: widget.news.length,
+        onPageChanged: (i) => setState(() => _index = i),
+        itemBuilder: _page,
       ),
       bottomNavigationBar: SafeArea(
         child: Padding(
@@ -1325,7 +1346,7 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: _index > 0 ? () => _show(_index - 1) : null,
+                  onPressed: _index > 0 ? () => _goTo(_index - 1) : null,
                   icon: const Icon(Icons.chevron_left),
                   label: const Text('Предыдущая запись',
                       textAlign: TextAlign.center),
@@ -1335,7 +1356,7 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
               Expanded(
                 child: OutlinedButton.icon(
                   onPressed: _index < widget.news.length - 1
-                      ? () => _show(_index + 1)
+                      ? () => _goTo(_index + 1)
                       : null,
                   icon: const Icon(Icons.chevron_right),
                   iconAlignment: IconAlignment.end,
@@ -1346,6 +1367,75 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Фото на весь экран с масштабированием.
+class PhotoViewer extends StatefulWidget {
+  const PhotoViewer(this.url, {super.key});
+  final String url;
+
+  @override
+  State<PhotoViewer> createState() => _PhotoViewerState();
+}
+
+class _PhotoViewerState extends State<PhotoViewer> {
+  final _transform = TransformationController();
+  Offset _tap = Offset.zero;
+
+  @override
+  void dispose() {
+    _transform.dispose();
+    super.dispose();
+  }
+
+  // Двойной тап: приблизить к точке касания или вернуть исходный вид.
+  void _doubleTap() {
+    const scale = 2.5;
+    _transform.value = _transform.value.isIdentity()
+        ? (Matrix4.identity()
+          ..translate(-_tap.dx * (scale - 1), -_tap.dy * (scale - 1))
+          ..scale(scale))
+        : Matrix4.identity();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          GestureDetector(
+            onDoubleTapDown: (details) => _tap = details.localPosition,
+            onDoubleTap: _doubleTap,
+            child: InteractiveViewer(
+              transformationController: _transform,
+              minScale: 1,
+              maxScale: 5,
+              child: Image.network(
+                widget.url,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => const Center(
+                  child: Text('Не удалось загрузить фото',
+                      style: TextStyle(color: Colors.white)),
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Align(
+              alignment: Alignment.topRight,
+              child: IconButton.filledTonal(
+                tooltip: 'Закрыть',
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.of(context).pop(),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
