@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:crop_your_image/crop_your_image.dart';
@@ -27,6 +28,7 @@ const dataUrl =
 /// 5 минут для тестов; перед релизом вернуть Duration(hours: 12).
 const refreshInterval = Duration(minutes: 5);
 
+const maxMedia = 5; // фото и видео в одной новости
 const releaseUrl =
     'https://github.com/Myp3uk23/my-city-app/releases/latest/download';
 
@@ -49,9 +51,10 @@ class ChevauApp extends StatelessWidget {
 }
 
 class News {
-  News(this.title, this.date, this.body, {this.image, this.video});
+  News(this.title, this.date, this.body,
+      {this.images = const [], this.videos = const []});
   final String title, date, body;
-  final String? image, video;
+  final List<String> images, videos;
 
   DateTime? get publishedAt {
     final d = DateTime.tryParse(date);
@@ -98,10 +101,18 @@ class CityData {
       return url.isEmpty ? null : url;
     }
 
+    // Новый массив или старое одиночное поле.
+    List<String> urls(Map n, String plural, String single) {
+      final value = n[plural];
+      final raw = value is List ? value : [n[single]];
+      return raw.map(imageUrl).whereType<String>().take(maxMedia).toList();
+    }
+
     final news = [
       for (final n in (json['news'] as List).whereType<Map>())
         News(text(n['title']), text(n['date']), text(n['body']),
-            image: imageUrl(n['image']), video: imageUrl(n['video'])),
+            images: urls(n, 'images', 'image'),
+            videos: urls(n, 'videos', 'video')),
     ];
     // Новые сверху; записи без распознанной даты — в конце.
     final oldest = DateTime.fromMillisecondsSinceEpoch(0);
@@ -506,11 +517,11 @@ void checkGitHub(http.Response response) {
 const maxPhotoBytes = 5 * 1024 * 1024;
 
 /// Загружает фото в папку news и возвращает прямую ссылку на него.
-Future<String> uploadPhoto(String token, Uint8List bytes) async {
+Future<String> uploadPhoto(String token, Uint8List bytes, int index) async {
   if (bytes.length > maxPhotoBytes) {
     throw const PublishError('Фото слишком большое, выберите другое');
   }
-  final name = 'img_${DateTime.now().millisecondsSinceEpoch}.jpg';
+  final name = 'img_${DateTime.now().millisecondsSinceEpoch}_$index.jpg';
   final uri = Uri.parse(
       'https://api.github.com/repos/Myp3uk23/city-data/contents/news/$name');
   try {
@@ -536,7 +547,7 @@ Future<String> uploadPhoto(String token, Uint8List bytes) async {
 
 /// Добавляет новость в places.json и возвращает новое содержимое файла.
 /// Токен используется только в заголовках, не сохраняется и не логируется.
-Future<String> publishNews(String token, Map<String, String> item) async {
+Future<String> publishNews(String token, Map<String, Object> item) async {
   final uri = Uri.parse(contentsUrl);
   final headers = {
     'Authorization': 'Bearer $token',
@@ -712,6 +723,13 @@ class _CropScreenState extends State<CropScreen> {
   }
 }
 
+/// Фото в форме: байты из галереи и/или готовая ссылка.
+class Photo {
+  Photo({this.bytes, this.url});
+  final Uint8List? bytes;
+  String? url; // у фото из галереи появляется после загрузки
+}
+
 class PublishScreen extends StatefulWidget {
   const PublishScreen({super.key});
 
@@ -724,16 +742,15 @@ class _PublishScreenState extends State<PublishScreen> {
   final _title = TextEditingController();
   final _body = TextEditingController();
   final _image = TextEditingController();
-  final _video = TextEditingController();
+  final _videos = <TextEditingController>[];
   final _token = TextEditingController();
   bool _busy = false;
   bool _picking = false;
   String? _error;
-  Uint8List? _photo;
-  String? _photoUrl; // уже загруженное фото, чтобы не слать его повторно
+  final _photos = <Photo>[];
 
   Future<void> _pickPhoto() async {
-    if (_picking) return;
+    if (_picking || _photos.length >= maxMedia) return;
     setState(() => _picking = true);
     try {
       final picked = await ImagePicker().pickImage(
@@ -754,8 +771,7 @@ class _PublishScreenState extends State<PublishScreen> {
           preparePhoto, (bytes: cropped, maxSide: 1200, quality: 80));
       if (mounted) {
         setState(() {
-          _photo = result;
-          _photoUrl = null;
+          _photos.add(Photo(bytes: result));
           _error = null;
         });
       }
@@ -767,43 +783,104 @@ class _PublishScreenState extends State<PublishScreen> {
     }
   }
 
-  List<Widget> _photoSection() {
-    final photo = _photo;
+  void _addLink() {
+    final url = _image.text.trim();
+    if (_photos.length >= maxMedia) {
+      setState(() => _error = 'Можно добавить не больше $maxMedia фото');
+    } else if (!url.startsWith('https://')) {
+      setState(() => _error = 'Ссылка должна начинаться с https://');
+    } else {
+      setState(() {
+        _photos.add(Photo(url: url));
+        _image.clear();
+        _error = null;
+      });
+    }
+  }
+
+  void _removeVideo(TextEditingController c) {
+    setState(() => _videos.remove(c));
+    WidgetsBinding.instance.addPostFrameCallback((_) => c.dispose());
+  }
+
+  List<Widget> _mediaSection() {
+    final locked = _busy || _picking;
+    final full = _photos.length >= maxMedia;
     return [
-      if (photo != null) ...[
-        ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          // Так фото будет выглядеть в ленте.
-          child: AspectRatio(
-            aspectRatio: 16 / 9,
-            child: Image.memory(photo, fit: BoxFit.cover),
+      Text('Фото: ${_photos.length} из $maxMedia'),
+      for (final photo in _photos)
+        Padding(
+          key: ObjectKey(photo),
+          padding: const EdgeInsets.only(top: 8),
+          child: Stack(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: photo.bytes != null
+                      ? Image.memory(photo.bytes!, fit: BoxFit.cover)
+                      : Image.network(
+                          photo.url!,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) =>
+                              const Center(child: Text('Нет превью')),
+                        ),
+                ),
+              ),
+              Positioned(
+                top: 4,
+                right: 4,
+                child: IconButton.filledTonal(
+                  tooltip: 'Удалить фото',
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: locked
+                      ? null
+                      : () => setState(() => _photos.remove(photo)),
+                ),
+              ),
+            ],
           ),
         ),
-        TextButton.icon(
-          onPressed: _busy || _picking
-              ? null
-              : () => setState(() {
-                    _photo = null;
-                    _photoUrl = null;
-                  }),
-          icon: const Icon(Icons.delete_outline),
-          label: const Text('Убрать фото'),
-        ),
-      ],
+      const SizedBox(height: 8),
       if (_picking) const LinearProgressIndicator(),
       OutlinedButton.icon(
-        onPressed: _busy || _picking ? null : _pickPhoto,
+        onPressed: locked || full ? null : _pickPhoto,
         icon: const Icon(Icons.photo_library),
-        label: const Text('Выбрать фото'),
+        label: const Text('Добавить фото'),
+      ),
+      const SizedBox(height: 8),
+      _field(_image, 'Ссылка на картинку', link: true),
+      TextButton(
+        onPressed: locked || full ? null : _addLink,
+        child: const Text('Добавить по ссылке'),
+      ),
+      for (final c in _videos)
+        Row(
+          key: ObjectKey(c),
+          children: [
+            Expanded(child: _field(c, 'Ссылка на видео', link: true)),
+            IconButton(
+              tooltip: 'Удалить видео',
+              icon: const Icon(Icons.delete_outline),
+              onPressed: _busy ? null : () => _removeVideo(c),
+            ),
+          ],
+        ),
+      OutlinedButton.icon(
+        onPressed: _busy || _videos.length >= maxMedia
+            ? null
+            : () => setState(() => _videos.add(TextEditingController())),
+        icon: const Icon(Icons.video_call),
+        label: const Text('Добавить видео'),
       ),
       const SizedBox(height: 12),
-      if (photo == null) _field(_image, 'Или ссылка на картинку', link: true),
     ];
   }
 
   @override
   void dispose() {
-    for (final c in [_title, _body, _image, _video, _token]) {
+    for (final c in [_title, _body, _image, _token, ..._videos]) {
       c.dispose();
     }
     super.dispose();
@@ -816,20 +893,35 @@ class _PublishScreenState extends State<PublishScreen> {
       _busy = true;
       _error = null;
     });
-    var image = _image.text.trim();
-    final video = _video.text.trim();
+    // Ссылка введена, но кнопку «Добавить по ссылке» не нажали.
+    if (_image.text.trim().isNotEmpty) _addLink();
+    final videos = _videos
+        .map((c) => c.text.trim())
+        .where((v) => v.isNotEmpty)
+        .toList();
+    if (_image.text.trim().isNotEmpty ||
+        _photos.length > maxMedia ||
+        videos.length > maxMedia) {
+      setState(() {
+        _busy = false;
+        _error = 'Не больше $maxMedia фото и $maxMedia видео';
+      });
+      return;
+    }
     try {
       final token = _token.text.trim();
-      final photo = _photo;
-      if (photo != null) {
-        image = _photoUrl ??= await uploadPhoto(token, photo);
+      final images = <String>[];
+      // По очереди: параллельные коммиты в GitHub конфликтуют.
+      for (var i = 0; i < _photos.length; i++) {
+        final photo = _photos[i];
+        images.add(photo.url ??= await uploadPhoto(token, photo.bytes!, i));
       }
       final updated = await publishNews(token, {
         'title': _title.text.trim(),
         'date': DateTime.now().toIso8601String().substring(0, 19),
         'body': _body.text.trim(),
-        if (image.isNotEmpty) 'image': image,
-        if (video.isNotEmpty) 'video': video,
+        if (images.isNotEmpty) 'images': images,
+        if (videos.isNotEmpty) 'videos': videos,
       });
       if (mounted) Navigator.of(context).pop(updated);
       return;
@@ -898,8 +990,7 @@ class _PublishScreenState extends State<PublishScreen> {
               children: [
                 _field(_title, 'Заголовок', isRequired: true),
                 _field(_body, 'Текст новости', isRequired: true, lines: 5),
-                ..._photoSection(),
-                _field(_video, 'Ссылка на видео', link: true),
+                ..._mediaSection(),
                 _field(_token, 'Токен', isRequired: true, secret: true),
                 if (_error != null)
                   Padding(
@@ -953,6 +1044,7 @@ class NewsVideo extends StatefulWidget {
 }
 
 class _NewsVideoState extends State<NewsVideo> {
+  static VideoPlayerController? _playing;
   VideoPlayerController? _controller;
   bool _failed = false;
   double _placeholderHeight = 180;
@@ -979,7 +1071,12 @@ class _NewsVideoState extends State<NewsVideo> {
     if (mounted && _controller == controller) setState(() {});
   }
 
+  void _forget() {
+    if (_playing == _controller) _playing = null;
+  }
+
   void _retry() {
+    _forget();
     _controller?.dispose();
     setState(() {
       _controller = null;
@@ -997,6 +1094,7 @@ class _NewsVideoState extends State<NewsVideo> {
 
   @override
   void dispose() {
+    _forget();
     _controller?.dispose();
     super.dispose();
   }
@@ -1006,7 +1104,11 @@ class _NewsVideoState extends State<NewsVideo> {
       await c.pause();
     } else {
       if (c.value.position >= c.value.duration) await c.seekTo(Duration.zero);
-      if (mounted && widget.active) await c.play();
+      if (!mounted || !widget.active || _controller != c) return;
+      final previous = _playing;
+      _playing = c;
+      if (previous != c) await previous?.pause();
+      if (_controller == c) await c.play();
     }
   }
 
@@ -1015,6 +1117,8 @@ class _NewsVideoState extends State<NewsVideo> {
     final navigator = Navigator.of(context, rootNavigator: true);
     // Освобождаем плеер ленты; место под ним сохраняем той же высоты.
     _placeholderHeight = context.size?.height ?? 180;
+    if (_playing != c) await _playing?.pause();
+    _forget();
     setState(() => _controller = null);
     await c.pause();
     await c.dispose();
@@ -1220,24 +1324,28 @@ class NewsTab extends StatelessWidget {
       itemCount: news.length,
       itemBuilder: (context, i) {
         final n = news[i];
-        final image = n.image;
-        final video = n.video;
+        final photo = n.images.isEmpty ? null : n.images.first;
+        final video = n.videos.isEmpty ? null : n.videos.first;
+        final player = video == null
+            ? null
+            : NewsVideo(video, active: active, key: ValueKey(video));
         return Card(
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: () => onOpen(i),
             child: Column(
-            children: [
-              if (image != null && image.isNotEmpty)
-                RemoteImage(image, wide: true),
-              ListTile(
-                title: Text(n.title),
-                subtitle: Text('${n.formattedDate}\n\n${n.body}'),
-              ),
-              if (video != null && video.isNotEmpty)
-                NewsVideo(video, active: active, key: ValueKey(video)),
-            ],
-          ),
+              children: [
+                if (photo != null)
+                  RemoteImage(photo, wide: true)
+                else if (player != null)
+                  player,
+                ListTile(
+                  title: Text(n.title),
+                  subtitle: Text('${n.formattedDate}\n\n${n.body}'),
+                ),
+                if (photo != null && player != null) player,
+              ],
+            ),
           ),
         );
       },
@@ -1274,8 +1382,6 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
   // новость открывается с самого верха.
   Widget _page(BuildContext context, int i) {
     final n = widget.news[i];
-    final image = n.image;
-    final video = n.video;
     final theme = Theme.of(context);
 
     return SingleChildScrollView(
@@ -1283,23 +1389,7 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (image != null && image.isNotEmpty)
-            GestureDetector(
-              onTap: () => Navigator.of(context).push<void>(
-                MaterialPageRoute(builder: (_) => PhotoViewer(image)),
-              ),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.sizeOf(context).height * 0.7,
-                ),
-                child: Image.network(
-                  image,
-                  width: double.infinity,
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, __, ___) => const SizedBox(),
-                ),
-              ),
-            ),
+          if (n.images.isNotEmpty) Gallery(n.images),
           Padding(
             padding: const EdgeInsets.all(16),
             child: Column(
@@ -1318,11 +1408,11 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
               ],
             ),
           ),
-          // Плеер есть только у текущей страницы: при перелистывании
-          // старый освобождается, а новый инициализируется.
-          if (video != null && video.isNotEmpty)
+          // Плееры есть только у текущей страницы.
+          for (var j = 0; j < n.videos.length; j++)
             i == _index
-                ? NewsVideo(video, active: true)
+                ? NewsVideo(n.videos[j],
+                    active: true, key: ValueKey('$j ${n.videos[j]}'))
                 : const SizedBox(height: 180),
         ],
       ),
@@ -1372,33 +1462,98 @@ class _NewsDetailScreenState extends State<NewsDetailScreen> {
   }
 }
 
-/// Фото на весь экран с масштабированием.
+Widget brokenPhoto() => const Center(
+      child: Icon(Icons.broken_image, size: 48, color: Colors.grey),
+    );
+
+/// Галерея в новости: листается сама и не переключает новости.
+class Gallery extends StatefulWidget {
+  const Gallery(this.urls, {super.key});
+  final List<String> urls;
+
+  @override
+  State<Gallery> createState() => _GalleryState();
+}
+
+class _GalleryState extends State<Gallery> {
+  final _pages = PageController();
+  int _index = 0;
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    return Column(
+      children: [
+        SizedBox(
+          height: math.min(size.width, size.height * 0.7),
+          child: PageView.builder(
+            controller: _pages,
+            // Забирает свайп, даже если фото одно.
+            physics: const AlwaysScrollableScrollPhysics(
+                parent: ClampingScrollPhysics()),
+            itemCount: widget.urls.length,
+            onPageChanged: (i) => setState(() => _index = i),
+            itemBuilder: (context, i) => GestureDetector(
+              onTap: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => PhotoViewer(widget.urls, initialIndex: i),
+                ),
+              ),
+              child: Image.network(
+                widget.urls[i],
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => brokenPhoto(),
+              ),
+            ),
+          ),
+        ),
+        if (widget.urls.length > 1)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              for (var i = 0; i < widget.urls.length; i++)
+                Container(
+                  width: 8,
+                  height: 8,
+                  margin: const EdgeInsets.fromLTRB(3, 8, 3, 0),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: i == _index
+                        ? Theme.of(context).colorScheme.primary
+                        : Theme.of(context).colorScheme.outlineVariant,
+                  ),
+                ),
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+/// Фото на весь экран с перелистыванием и масштабированием.
 class PhotoViewer extends StatefulWidget {
-  const PhotoViewer(this.url, {super.key});
-  final String url;
+  const PhotoViewer(this.urls, {required this.initialIndex, super.key});
+  final List<String> urls;
+  final int initialIndex;
 
   @override
   State<PhotoViewer> createState() => _PhotoViewerState();
 }
 
 class _PhotoViewerState extends State<PhotoViewer> {
-  final _transform = TransformationController();
-  Offset _tap = Offset.zero;
+  late final _pages = PageController(initialPage: widget.initialIndex);
+  bool _zoomed = false;
 
   @override
   void dispose() {
-    _transform.dispose();
+    _pages.dispose();
     super.dispose();
-  }
-
-  // Двойной тап: приблизить к точке касания или вернуть исходный вид.
-  void _doubleTap() {
-    const scale = 2.5;
-    _transform.value = _transform.value.isIdentity()
-        ? (Matrix4.identity()
-          ..translate(-_tap.dx * (scale - 1), -_tap.dy * (scale - 1))
-          ..scale(scale))
-        : Matrix4.identity();
   }
 
   @override
@@ -1408,21 +1563,17 @@ class _PhotoViewerState extends State<PhotoViewer> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          GestureDetector(
-            onDoubleTapDown: (details) => _tap = details.localPosition,
-            onDoubleTap: _doubleTap,
-            child: InteractiveViewer(
-              transformationController: _transform,
-              minScale: 1,
-              maxScale: 5,
-              child: Image.network(
-                widget.url,
-                fit: BoxFit.contain,
-                errorBuilder: (_, __, ___) => const Center(
-                  child: Text('Не удалось загрузить фото',
-                      style: TextStyle(color: Colors.white)),
-                ),
-              ),
+          PageView.builder(
+            controller: _pages,
+            // При увеличении палец двигает фото, а не листает.
+            physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
+            itemCount: widget.urls.length,
+            onPageChanged: (_) => setState(() => _zoomed = false),
+            itemBuilder: (_, i) => ZoomablePhoto(
+              widget.urls[i],
+              onZoom: (zoomed) {
+                if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
+              },
             ),
           ),
           SafeArea(
@@ -1439,6 +1590,58 @@ class _PhotoViewerState extends State<PhotoViewer> {
       ),
     );
   }
+}
+
+class ZoomablePhoto extends StatefulWidget {
+  const ZoomablePhoto(this.url, {required this.onZoom, super.key});
+  final String url;
+  final ValueChanged<bool> onZoom;
+
+  @override
+  State<ZoomablePhoto> createState() => _ZoomablePhotoState();
+}
+
+class _ZoomablePhotoState extends State<ZoomablePhoto> {
+  final _transform = TransformationController();
+  Offset _tap = Offset.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _transform.addListener(() =>
+        widget.onZoom(_transform.value.getMaxScaleOnAxis() > 1.01));
+  }
+
+  @override
+  void dispose() {
+    _transform.dispose();
+    super.dispose();
+  }
+
+  void _doubleTap() {
+    const scale = 2.5;
+    _transform.value = _transform.value.getMaxScaleOnAxis() <= 1.01
+        ? (Matrix4.identity()
+          ..translate(-_tap.dx * (scale - 1), -_tap.dy * (scale - 1))
+          ..scale(scale))
+        : Matrix4.identity();
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+        onDoubleTapDown: (details) => _tap = details.localPosition,
+        onDoubleTap: _doubleTap,
+        child: InteractiveViewer(
+          transformationController: _transform,
+          minScale: 1,
+          maxScale: 5,
+          child: Image.network(
+            widget.url,
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => brokenPhoto(),
+          ),
+        ),
+      );
 }
 
 class MapTab extends StatelessWidget {
